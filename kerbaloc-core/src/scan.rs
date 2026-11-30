@@ -32,6 +32,18 @@ pub struct ModUnit {
     pub official_langs: Vec<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct SourceDiagnostic {
+    pub file: PathBuf,
+    pub warning: cfg::SourceWarning,
+}
+
+#[derive(Debug, Clone)]
+pub struct ScanReport {
+    pub units: Vec<ModUnit>,
+    pub source_diagnostics: Vec<SourceDiagnostic>,
+}
+
 pub fn slug(s: &str) -> String {
     let s = Regex::new(r"^\d{3}_").unwrap().replace(s, "");
     let s = Regex::new(r"(?i)^z{1,3}_").unwrap().replace(&s, "");
@@ -180,10 +192,17 @@ fn resolve_owner(ksp_root: &Path, file: &Path, ckan: Option<&CkanRegistry>) -> O
 }
 
 pub fn scan_gamedata(ksp_root: &Path) -> Vec<ModUnit> {
+    scan_gamedata_report(ksp_root).units
+}
+
+/// Scan game-owned input with KSP-compatible recovery, retaining file/line
+/// diagnostics for callers that need to review how the source was interpreted.
+pub fn scan_gamedata_report(ksp_root: &Path) -> ScanReport {
     let gamedata = ksp_root.join("GameData");
     let ckan = CkanRegistry::load(ksp_root);
     type Group = (Owner, Vec<PathBuf>, BTreeMap<String, String>, Vec<String>);
     let mut groups: BTreeMap<String, Group> = BTreeMap::new();
+    let mut source_diagnostics = Vec::new();
 
     for e in WalkDir::new(&gamedata).into_iter().filter_map(Result::ok) {
         let p = e.path();
@@ -201,9 +220,12 @@ pub fn scan_gamedata(ksp_root: &Path) -> Vec<ModUnit> {
         let Ok(text) = std::fs::read_to_string(p) else {
             continue;
         };
-        let Ok(root) = cfg::parse(&text) else {
-            continue;
-        };
+        let parsed = cfg::parse_source(&text);
+        source_diagnostics.extend(parsed.warnings.into_iter().map(|warning| SourceDiagnostic {
+            file: p.to_path_buf(),
+            warning,
+        }));
+        let root = parsed.root;
         let entries = loc::extract_localization(&root, "en-us");
         if entries.is_empty() {
             continue;
@@ -226,7 +248,7 @@ pub fn scan_gamedata(ksp_root: &Path) -> Vec<ModUnit> {
         }
     }
 
-    groups
+    let units = groups
         .into_iter()
         .map(|(key, (owner, files, entries, official_langs))| ModUnit {
             source_hash: hash::source_hash(&entries),
@@ -239,5 +261,9 @@ pub fn scan_gamedata(ksp_root: &Path) -> Vec<ModUnit> {
             entries,
             official_langs,
         })
-        .collect()
+        .collect();
+    ScanReport {
+        units,
+        source_diagnostics,
+    }
 }

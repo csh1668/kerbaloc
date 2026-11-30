@@ -532,7 +532,15 @@ fn main() {
             println!("언어를 en-us로 복원했습니다.");
         }
         Cmd::Scan => {
-            let units = scan::scan_gamedata(&root);
+            let report = scan::scan_gamedata_report(&root);
+            for diagnostic in &report.source_diagnostics {
+                eprintln!(
+                    "원문 해석 경고: {}: {}",
+                    diagnostic.file.display(),
+                    diagnostic.warning
+                );
+            }
+            let units = report.units;
             println!("{:<44} {:<12} {:>6}  해시", "ModId", "버전", "키수");
             for u in &units {
                 println!(
