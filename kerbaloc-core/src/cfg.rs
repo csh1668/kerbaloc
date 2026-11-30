@@ -1,10 +1,167 @@
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Node {
     pub name: String,
     pub values: Vec<(String, String)>,
     pub children: Vec<Node>,
+}
+
+/// Compatibility diagnostics for game-owned input, never permission to accept
+/// malformed generated translation packs. `line` is a one-based source line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SourceWarning {
+    UnclosedNode { line: usize, name: String },
+    UnexpectedClosingBrace { line: usize },
+    IgnoredToken { line: usize, token: String },
+}
+
+impl std::fmt::Display for SourceWarning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnclosedNode { line, name } => write!(
+                f,
+                "줄 {line}: 닫히지 않은 '{name}' 노드 — KSP처럼 파일 끝까지 읽은 내용을 보존했습니다"
+            ),
+            Self::UnexpectedClosingBrace { line } => write!(
+                f,
+                "줄 {line}: 최상위의 여분 닫는 중괄호 — KSP처럼 이후 내용을 읽지 않았습니다"
+            ),
+            Self::IgnoredToken { line, token } => write!(
+                f,
+                "줄 {line}: 값이나 노드 이름으로 쓰이지 않는 토큰 '{token}'을 건너뛰었습니다"
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceParse {
+    pub root: Node,
+    pub warnings: Vec<SourceWarning>,
+}
+
+enum SourceToken<'a> {
+    Open,
+    Close,
+    Value(&'a str, &'a str),
+    Bare(&'a str),
+}
+
+fn source_line<'a>(raw: &'a str, line: usize, out: &mut Vec<(usize, SourceToken<'a>)>) {
+    // ConfigNode separates braces before interpreting the first '='. Quotes
+    // do not escape comments or braces in this format.
+    let raw = strip_comment(raw);
+    let mut start = 0;
+    fn value<'a>(part: &'a str, line: usize, out: &mut Vec<(usize, SourceToken<'a>)>) {
+        let part = part.trim();
+        if !part.is_empty() {
+            let token = match part.split_once('=') {
+                Some((key, value)) => SourceToken::Value(key.trim(), value.trim()),
+                None => SourceToken::Bare(part),
+            };
+            out.push((line, token));
+        }
+    }
+    // Flush each piece separately so a value cannot consume a structural brace.
+    for (offset, ch) in raw.char_indices() {
+        if matches!(ch, '{' | '}') {
+            value(&raw[start..offset], line, out);
+            start = offset + 1;
+            out.push((
+                line,
+                if ch == '{' {
+                    SourceToken::Open
+                } else {
+                    SourceToken::Close
+                },
+            ));
+        }
+    }
+    value(&raw[start..], line, out);
+}
+
+/// Read a source CFG using KSP ConfigNode's tolerant input semantics.
+///
+/// EOF preserves open nodes; an unmatched top-level '}' ends the input; a bare
+/// name only names an immediately following '{'. The original file is never
+/// rewritten. Call [`parse`] to validate generated/installed translation CFGs.
+pub fn parse_source(text: &str) -> SourceParse {
+    // KSP's file reader consumes the UTF-8 BOM before ConfigNode sees the text.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut tokens = Vec::new();
+    let (mut start, mut line, mut after_cr) = (0, 1, false);
+    for (offset, ch) in text.char_indices() {
+        if ch == '\n' && after_cr {
+            start = offset + 1;
+            after_cr = false;
+            continue;
+        }
+        after_cr = ch == '\r';
+        if matches!(ch, '\n' | '\r') {
+            source_line(&text[start..offset], line, &mut tokens);
+            start = offset + 1;
+            line += 1;
+        }
+    }
+    source_line(&text[start..], line, &mut tokens);
+
+    let empty = |name: String| Node {
+        name,
+        values: vec![],
+        children: vec![],
+    };
+    let mut nodes = vec![(0, empty(String::new()))];
+    let mut warnings = Vec::new();
+    let mut index = 0;
+    while let Some((line, token)) = tokens.get(index) {
+        match token {
+            SourceToken::Value(key, value) => {
+                nodes
+                    .last_mut()
+                    .unwrap()
+                    .1
+                    .values
+                    .push((key.to_string(), value.to_string()));
+            }
+            SourceToken::Open => nodes.push((*line, empty(String::new()))),
+            SourceToken::Close => {
+                if nodes.len() == 1 {
+                    warnings.push(SourceWarning::UnexpectedClosingBrace { line: *line });
+                    break;
+                }
+                let (_, node) = nodes.pop().unwrap();
+                nodes.last_mut().unwrap().1.children.push(node);
+            }
+            SourceToken::Bare(name) => {
+                if matches!(tokens.get(index + 1), Some((_, SourceToken::Open))) {
+                    let opening_line = tokens[index + 1].0;
+                    nodes.push((opening_line, empty(name.to_string())));
+                    index += 1;
+                } else {
+                    warnings.push(SourceWarning::IgnoredToken {
+                        line: *line,
+                        token: name.to_string(),
+                    });
+                }
+            }
+        }
+        index += 1;
+    }
+    while nodes.len() > 1 {
+        let (line, node) = nodes.pop().unwrap();
+        warnings.push(SourceWarning::UnclosedNode {
+            line,
+            name: node.name.clone(),
+        });
+        nodes.last_mut().unwrap().1.children.push(node);
+    }
+    SourceParse {
+        root: nodes.pop().unwrap().1,
+        warnings,
+    }
 }
 
 #[derive(Debug, Error)]

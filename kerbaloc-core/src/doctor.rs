@@ -34,9 +34,7 @@ pub fn detect_pollution(ksp_root: &Path) -> Vec<Pollution> {
         let Ok(text) = std::fs::read_to_string(p) else {
             continue;
         };
-        let Ok(root) = cfg::parse(&text) else {
-            continue;
-        };
+        let root = cfg::parse_source(&text).root;
         let en = loc::extract_localization(&root, "en-us");
         if en.is_empty() {
             continue;
