@@ -33,6 +33,18 @@ pub struct ModUnit {
     pub official_langs: Vec<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct SourceDiagnostic {
+    pub file: PathBuf,
+    pub warning: cfg::SourceWarning,
+}
+
+#[derive(Debug, Clone)]
+pub struct ScanReport {
+    pub units: Vec<ModUnit>,
+    pub source_diagnostics: Vec<SourceDiagnostic>,
+}
+
 pub fn slug(s: &str) -> String {
     let s = Regex::new(r"^\d{3}_").unwrap().replace(s, "");
     let s = Regex::new(r"(?i)^z{1,3}_").unwrap().replace(&s, "");
@@ -238,6 +250,12 @@ struct Group {
 }
 
 pub fn scan_gamedata(ksp_root: &Path) -> Vec<ModUnit> {
+    scan_gamedata_report(ksp_root).units
+}
+
+/// Scan game-owned input with KSP-compatible recovery, retaining file/line
+/// diagnostics for callers that need to review how the source was interpreted.
+pub fn scan_gamedata_report(ksp_root: &Path) -> ScanReport {
     let gamedata = ksp_root.join("GameData");
     let ckan = CkanRegistry::load(ksp_root);
     let mut avc_cache = AvcCache::new();
@@ -260,6 +278,7 @@ pub fn scan_gamedata(ksp_root: &Path) -> Vec<ModUnit> {
     let mut name_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut real_keys = BTreeSet::new();
     let mut scanned = Vec::new();
+    let mut source_diagnostics = Vec::new();
 
     // Discover names globally before selecting any synthetic entries. A second
     // plain PART is ambiguous even if its text already uses localization tags.
@@ -267,9 +286,12 @@ pub fn scan_gamedata(ksp_root: &Path) -> Vec<ModUnit> {
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
         };
-        let Ok(root) = cfg::parse(&text) else {
-            continue;
-        };
+        let parsed = cfg::parse_source(&text);
+        source_diagnostics.extend(parsed.warnings.into_iter().map(|warning| SourceDiagnostic {
+            file: path.clone(),
+            warning,
+        }));
+        let root = parsed.root;
         for name in parts::plain_part_names(&root) {
             *name_counts.entry(name.to_string()).or_default() += 1;
         }
@@ -327,7 +349,7 @@ pub fn scan_gamedata(ksp_root: &Path) -> Vec<ModUnit> {
         }
     }
 
-    groups
+    let units = groups
         .into_iter()
         .map(|(key, group)| ModUnit {
             source_hash: hash::source_hash(&group.entries),
@@ -341,5 +363,9 @@ pub fn scan_gamedata(ksp_root: &Path) -> Vec<ModUnit> {
             part_fields: group.part_fields,
             official_langs: group.official_langs,
         })
-        .collect()
+        .collect();
+    ScanReport {
+        units,
+        source_diagnostics,
+    }
 }
